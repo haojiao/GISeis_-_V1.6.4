@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GISeis 测量质检助手 V1.6.4
 // @namespace    https://giseis.com/
-// @version      1.6.5
+// @version      1.6.6
 // @description  编号与照片/视频检查、自动通过或不通过并填写原因、手动开始/停止
 // @match        *://giseis.com/Fun/OpenCheck_Chk_Sur*
 // @match        *://*.giseis.com/Fun/OpenCheck_Chk_Sur*
@@ -14,10 +14,12 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.6.5';
+    const VERSION = '1.6.6';
     const PANEL_ID = 'giseis-qc-helper';
     const FLOAT_ID = 'giseis-qc-float';
     const MISSING_MEDIA_REASON = '缺少照片或视频';
+    const LINE_FORMAT = /^\d{4}$/;
+    const POINT_FORMAT = /^\d{4}\.5$/;
 
     // ============================================================
     // GISeis 字段
@@ -280,13 +282,47 @@
     // 当前记录的照片/视频检查
     // ============================================================
 
+    function isVisibleFallbackMedia(element) {
+
+        const visualElement = element.tagName === 'SOURCE'
+            ? element.closest('video')
+            : element;
+
+        if (!visualElement) {
+            return false;
+        }
+
+        try {
+            const view = visualElement.ownerDocument.defaultView;
+            const style = view.getComputedStyle(visualElement);
+            const rect = visualElement.getBoundingClientRect();
+
+            if (
+                style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                Number(style.opacity) === 0
+            ) {
+                return false;
+            }
+
+            // 页面没有 #DivImage 时，只把可见的大尺寸媒体视为质检附件，排除工具栏图标。
+            return rect.width >= 64 && rect.height >= 48;
+        } catch (e) {
+            return false;
+        }
+    }
+
+
     function readMediaInfo(n) {
 
         const reason = findElementDeep('snpNPReason');
         const input = reason ? reason.element : null;
-        const container = reason
-            ? reason.document.getElementById('DivImage')
+        const doc = reason ? reason.document : null;
+        const knownContainer = doc
+            ? doc.getElementById('DivImage')
             : null;
+        // 新版质检页可能没有旧版 #DivImage；此时扫描页面中可见的大尺寸媒体。
+        const container = knownContainer || (doc ? doc.body : null);
         const key = getRecordKey(n);
         const media = {
             status: 'unknown',
@@ -300,12 +336,12 @@
             return media;
         }
 
-        // 限定附件区域，避免把页面图标当成照片
-        const sources = [...container.querySelectorAll('img, video, video source')]
-            .map(element => ({
-                tag: element.tagName,
-                src: (element.getAttribute('src') || '').trim()
-            }));
+        const candidates = [...container.querySelectorAll('img, video, video source')]
+            .filter(element => knownContainer || isVisibleFallbackMedia(element));
+        const sources = candidates.map(element => ({
+            tag: element.tagName,
+            src: (element.getAttribute('src') || '').trim()
+        }));
         const validSources = sources.filter(source =>
             source.src &&
             !/^(?:#|about:|javascript:)/i.test(source.src)
@@ -316,10 +352,13 @@
             source.tag === 'VIDEO' || source.tag === 'SOURCE'
         );
 
-        const loading = reason.document.readyState === 'loading' ||
+        const loadingText = knownContainer
+            ? container.textContent || ''
+            : (container.innerText || '').replace(/正在加载\/确认/g, '');
+        const loading = doc.readyState === 'loading' ||
             container.getAttribute('aria-busy') === 'true' ||
             !!container.querySelector('[aria-busy="true"]') ||
-            /正在加载|加载中|\bloading\b/i.test(container.textContent || '');
+            /正在加载|加载中|\bloading\b/i.test(loadingText);
         const signature = JSON.stringify({ sources, loading });
 
         if (
@@ -335,7 +374,7 @@
             };
         }
 
-        // 附件和记录稳定后再下结论，给异步插入留出时间
+        // 附件和记录稳定后再下结论；无附件区域时也等待稳定后确认缺失。
         if (loading || Date.now() - mediaObservation.since < STABLE_MS) {
             media.status = 'loading';
         } else {
@@ -351,19 +390,28 @@
     function getRejectionReasons(n, media) {
 
         const reasons = [];
+        const swapped = areLineAndPointSwapped(n);
+        const add = (summary, detail = summary) => reasons.push({ summary, detail });
 
-        if (n.lineCheck.status === 'bad') {
-            reasons.push({
-                summary: '线号与归算线号不一致',
-                detail: `线号与归算线号不一致（${n.line}≠${n.calcLine}）`
-            });
+        if (swapped) {
+            add('线号和点号填反', `线号和点号填反（线号：${n.line}，点号：${n.point}）`);
         }
 
-        if (n.pointCheck.status === 'bad') {
-            reasons.push({
-                summary: '点号与归算点号不一致',
-                detail: `点号与归算点号不一致（${n.point}≠${n.calcPoint}）`
-            });
+        for (const [label, original, calculated, check, expected] of [
+            ['线号', n.line, n.calcLine, n.lineCheck, '4位数字'],
+            ['点号', n.point, n.calcPoint, n.pointCheck, '4位数字加 .5']
+        ]) {
+            if (check.status === 'unknown') {
+                continue;
+            }
+            if (!swapped && check.issue === 'format') {
+                add(`${label}格式错误`, `${label}格式错误（${original}，应为${expected}）`);
+            }
+            if (isMissingNumber(calculated)) {
+                add(`缺少归算${label}`);
+            } else if (check.issue === 'mismatch') {
+                add(`${label}与归算${label}不一致`, `${label}与归算${label}不一致（${original}≠${calculated}）`);
+            }
         }
 
         if (media.status === 'missing') {
@@ -551,14 +599,33 @@
     // 编号比较
     // ============================================================
 
-    function compareValue(a, b) {
+    function isMissingNumber(value) {
 
-        if (!a || !b) {
+        const text = cleanText(value);
+        return !text || /^(?:[-–—]+|无|暂无|未填写|未读取)$/i.test(text);
+    }
 
+
+    function areLineAndPointSwapped(n) {
+        return POINT_FORMAT.test(n.line) && LINE_FORMAT.test(n.point);
+    }
+
+
+    function compareValue(a, b, label, format) {
+
+        if (isMissingNumber(a)) {
             return {
                 status: 'unknown',
                 text: '？未读取'
             };
+        }
+
+        if (!format.test(a)) {
+            return { status: 'bad', issue: 'format', text: `✗ ${label}格式错误` };
+        }
+
+        if (isMissingNumber(b)) {
+            return { status: 'bad', issue: 'missing', text: `✗ 缺少归算${label}` };
         }
 
 
@@ -576,6 +643,7 @@
 
         return {
             status: 'bad',
+            issue: 'mismatch',
             text: '✗ 不匹配'
         };
     }
@@ -618,13 +686,17 @@
             lineCheck:
                 compareValue(
                     line,
-                    calcLine
+                    calcLine,
+                    '线号',
+                    LINE_FORMAT
                 ),
 
             pointCheck:
                 compareValue(
                     point,
-                    calcPoint
+                    calcPoint,
+                    '点号',
+                    POINT_FORMAT
                 )
         };
     }
@@ -651,28 +723,12 @@
 
     function getRecordKey(n) {
 
-        if (
-            !n.line ||
-            !n.calcLine ||
-            !n.point ||
-            !n.calcPoint
-        ) {
-
+        // 归算值可能迟到，不能把同一条记录补齐归算值误当成提交后切换记录。
+        if (isMissingNumber(n.line) || isMissingNumber(n.point)) {
             return '';
         }
 
-
-        return [
-
-            normalizeNumber(n.line),
-
-            normalizeNumber(n.calcLine),
-
-            normalizeNumber(n.point),
-
-            normalizeNumber(n.calcPoint)
-
-        ].join('|');
+        return JSON.stringify([n.line, n.point]);
     }
 
 
@@ -1688,8 +1744,16 @@
             n.pointCheck.status === 'bad'
         ) {
 
-            el.textContent =
-                '✗ 编号不匹配';
+            const issues = [n.lineCheck.issue, n.pointCheck.issue];
+            if (areLineAndPointSwapped(n)) {
+                el.textContent = '✗ 线号和点号填反';
+            } else if (issues.includes('format')) {
+                el.textContent = '✗ 编号格式错误';
+            } else if (issues.includes('missing')) {
+                el.textContent = '✗ 缺少归算编号';
+            } else {
+                el.textContent = '✗ 编号不匹配';
+            }
 
             el.classList.add(
                 'summary-bad'
@@ -2423,7 +2487,7 @@
                         : (media.hasPhoto ? '有照片' : '有视频'))
                     : (media.status === 'missing'
                         ? MISSING_MEDIA_REASON
-                        : (media.status === 'loading' ? '正在加载/确认' : '未找到附件区域')),
+                        : (media.status === 'loading' ? '正在加载/确认' : '附件状态未知')),
                 media.status === 'present' ? 'ok'
                     : (media.status === 'missing' ? 'bad' : 'unknown')
             );
