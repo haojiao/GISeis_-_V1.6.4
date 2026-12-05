@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GISeis 测量质检助手 V1.6.4
 // @namespace    https://giseis.com/
-// @version      1.6.6
+// @version      1.6.7
 // @description  编号与照片/视频检查、自动通过或不通过并填写原因、手动开始/停止
 // @match        *://giseis.com/Fun/OpenCheck_Chk_Sur*
 // @match        *://*.giseis.com/Fun/OpenCheck_Chk_Sur*
@@ -14,12 +14,12 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.6.6';
+    const VERSION = '1.6.7';
     const PANEL_ID = 'giseis-qc-helper';
     const FLOAT_ID = 'giseis-qc-float';
     const MISSING_MEDIA_REASON = '缺少照片或视频';
     const LINE_FORMAT = /^\d{4}$/;
-    const POINT_FORMAT = /^\d{4}\.5$/;
+    const SWAPPED_LINE_FORMAT = /^\d{4}\.5$/;
 
     // ============================================================
     // GISeis 字段
@@ -61,6 +61,7 @@
     // 每个原因输入框只在页面加载或重建后清空一次
     const clearedReasonInputs = new WeakSet();
     const autoRejectionReasons = new WeakMap();
+    const manualRejectionReasonEdits = new WeakMap();
     let mediaObservation = null;
 
     // 是否已经点击“开始审核”
@@ -266,12 +267,14 @@
         input.value = '';
         input.defaultValue = '';
 
-        // 用户编辑后，自动检测不再改写这段原因
-        for (const eventName of ['input', 'change']) {
-            input.addEventListener(eventName, () => {
-                autoRejectionReasons.delete(input);
+        // 用户编辑或清空后，当前记录的原因由用户接管，自动检查不再补写。
+        input.addEventListener('input', () => {
+            autoRejectionReasons.delete(input);
+            manualRejectionReasonEdits.set(input, {
+                key: getRecordKey(readNumberInfo()),
+                value: input.value
             });
-        }
+        });
 
         // 后续定时检查保留用户在本次页面中手动填写的原因
         clearedReasonInputs.add(input);
@@ -395,17 +398,16 @@
 
         if (swapped) {
             add('线号和点号填反', `线号和点号填反（线号：${n.line}，点号：${n.point}）`);
+        } else if (n.lineCheck.issue === 'format') {
+            add('线号格式错误', `线号格式错误（${n.line}，应为4位数字）`);
         }
 
-        for (const [label, original, calculated, check, expected] of [
-            ['线号', n.line, n.calcLine, n.lineCheck, '4位数字'],
-            ['点号', n.point, n.calcPoint, n.pointCheck, '4位数字加 .5']
+        for (const [label, original, calculated, check] of [
+            ['线号', n.line, n.calcLine, n.lineCheck],
+            ['点号', n.point, n.calcPoint, n.pointCheck]
         ]) {
             if (check.status === 'unknown') {
                 continue;
-            }
-            if (!swapped && check.issue === 'format') {
-                add(`${label}格式错误`, `${label}格式错误（${original}，应为${expected}）`);
             }
             if (isMissingNumber(calculated)) {
                 add(`缺少归算${label}`);
@@ -472,6 +474,19 @@
             return;
         }
 
+        const manualEdit = manualRejectionReasonEdits.get(input);
+        const recordKey = getRecordKey(n);
+        if (manualEdit) {
+            if (!recordKey || !manualEdit.key || manualEdit.key === recordKey) {
+                manualEdit.key ||= recordKey;
+                return;
+            }
+            manualRejectionReasonEdits.delete(input);
+            if (input.value === manualEdit.value) {
+                input.value = '';
+            }
+        }
+
         const previous = autoRejectionReasons.get(input);
         const ownsValue = previous && input.value === previous.value;
 
@@ -503,6 +518,16 @@
 
         if (!input || input.disabled || input.readOnly || !reasons.length) {
             return { ok: false, reason: '不通过原因输入框不可用或原因未确认' };
+        }
+
+        const recordKey = getRecordKey(n);
+        const manualEdit = manualRejectionReasonEdits.get(input);
+        if (manualEdit && manualEdit.key === recordKey) {
+            if (!cleanText(input.value)) {
+                return { ok: false, reason: '不通过原因已手动清空，请填写原因后再继续审核' };
+            }
+
+            return { ok: true, text: input.value };
         }
 
         const previous = autoRejectionReasons.get(input);
@@ -607,7 +632,7 @@
 
 
     function areLineAndPointSwapped(n) {
-        return POINT_FORMAT.test(n.line) && LINE_FORMAT.test(n.point);
+        return SWAPPED_LINE_FORMAT.test(n.line) && LINE_FORMAT.test(n.point);
     }
 
 
@@ -620,7 +645,7 @@
             };
         }
 
-        if (!format.test(a)) {
+        if (format && !format.test(a)) {
             return { status: 'bad', issue: 'format', text: `✗ ${label}格式错误` };
         }
 
@@ -695,8 +720,7 @@
                 compareValue(
                     point,
                     calcPoint,
-                    '点号',
-                    POINT_FORMAT
+                    '点号'
                 )
         };
     }
