@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "GISeis 测量质检助手",
+  "version": "1.6.7",
+  "description": "测量质检页面的编号与附件检查、原因填写和批量审核，支持手动开始及停止。",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "GISeis 测量质检助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://giseis.com/Fun/OpenCheck_Chk_Sur*",
+        "*://*.giseis.com/Fun/OpenCheck_Chk_Sur*",
+        "*://giseis.com/html/M_CHK/Q_Check_Survey.html*",
+        "*://*.giseis.com/html/M_CHK/Q_Check_Survey.html*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ]
+}
