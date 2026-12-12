@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GISeis 测量质检助手 V1.6.4
 // @namespace    https://giseis.com/
-// @version      1.6.7
+// @version      1.6.8
 // @description  编号与照片/视频检查、自动通过或不通过并填写原因、手动开始/停止
 // @match        *://giseis.com/Fun/OpenCheck_Chk_Sur*
 // @match        *://*.giseis.com/Fun/OpenCheck_Chk_Sur*
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.6.7';
+    const VERSION = '1.6.8';
     const PANEL_ID = 'giseis-qc-helper';
     const FLOAT_ID = 'giseis-qc-float';
     const MISSING_MEDIA_REASON = '缺少照片或视频';
@@ -43,7 +43,7 @@
     const STABLE_MS = 1200;
 
     // 点击后最长确认时间
-    const VERIFY_TIMEOUT_MS = 8000;
+    const VERIFY_TIMEOUT_MS = 20000;
 
     // 提交状态轮询
     const VERIFY_POLL_MS = 400;
@@ -235,10 +235,10 @@
     }
 
 
-    function getTextByIdDeep(id) {
+    function getTextByIdDeep(id, rootWindow = window) {
 
         const result =
-            findElementDeep(id);
+            findElementDeep(id, rootWindow);
 
         return result
             ? getElementText(result.element)
@@ -316,17 +316,31 @@
     }
 
 
+    function collectReviewMedia(doc) {
+
+        const knownContainer = doc ? doc.getElementById('DivImage') : null;
+        const container = knownContainer || (doc ? doc.body : null);
+        const sources = container
+            ? [...container.querySelectorAll('img, video, video source')]
+                .filter(element => knownContainer || isVisibleFallbackMedia(element))
+                .map(element => ({
+                    tag: element.tagName,
+                    src: (element.getAttribute('src') || '').trim()
+                }))
+            : [];
+
+        return { knownContainer, container, sources };
+    }
+
+
     function readMediaInfo(n) {
 
         const reason = findElementDeep('snpNPReason');
         const input = reason ? reason.element : null;
         const doc = reason ? reason.document : null;
-        const knownContainer = doc
-            ? doc.getElementById('DivImage')
-            : null;
         // 新版质检页可能没有旧版 #DivImage；此时扫描页面中可见的大尺寸媒体。
-        const container = knownContainer || (doc ? doc.body : null);
-        const key = getRecordKey(n);
+        const { knownContainer, container, sources } = collectReviewMedia(doc);
+        const key = getRecordKey(n, doc);
         const media = {
             status: 'unknown',
             hasPhoto: false,
@@ -339,12 +353,6 @@
             return media;
         }
 
-        const candidates = [...container.querySelectorAll('img, video, video source')]
-            .filter(element => knownContainer || isVisibleFallbackMedia(element));
-        const sources = candidates.map(element => ({
-            tag: element.tagName,
-            src: (element.getAttribute('src') || '').trim()
-        }));
         const validSources = sources.filter(source =>
             source.src &&
             !/^(?:#|about:|javascript:)/i.test(source.src)
@@ -678,26 +686,26 @@
     // 读取编号
     // ============================================================
 
-    function readNumberInfo() {
+    function readNumberInfo(rootWindow = window) {
 
         const line =
             getTextByIdDeep(
-                FIELD_IDS.line
+                FIELD_IDS.line, rootWindow
             );
 
         const calcLine =
             getTextByIdDeep(
-                FIELD_IDS.calcLine
+                FIELD_IDS.calcLine, rootWindow
             );
 
         const point =
             getTextByIdDeep(
-                FIELD_IDS.point
+                FIELD_IDS.point, rootWindow
             );
 
         const calcPoint =
             getTextByIdDeep(
-                FIELD_IDS.calcPoint
+                FIELD_IDS.calcPoint, rootWindow
             );
 
 
@@ -745,14 +753,43 @@
     // 记录签名
     // ============================================================
 
-    function getRecordKey(n) {
+    function getRecordIdentity(n, doc = null) {
 
         // 归算值可能迟到，不能把同一条记录补齐归算值误当成提交后切换记录。
         if (isMissingNumber(n.line) || isMissingNumber(n.point)) {
-            return '';
+            return { key: '', numberKey: '', attachments: [] };
         }
 
-        return JSON.stringify([n.line, n.point]);
+        if (!doc) {
+            const reason = findElementDeep('snpNPReason');
+            doc = reason ? reason.document : null;
+        }
+        // 同一线点可以分别有照片和视频记录。只读取声明的附件来源，
+        // 不把播放时间、缓冲状态、poster 或播放器 DOM 变化当成新记录。
+        const attachments = [...new Set(collectReviewMedia(doc).sources
+            .filter(source => source.src && !/^(?:#|about:|javascript:)/i.test(source.src))
+            .map(source => {
+                let address = source.src;
+                try {
+                    const url = new URL(address, doc.baseURI);
+                    url.hash = '';
+                    address = url.href;
+                } catch (e) {}
+                const kind = source.tag === 'IMG' ? 'photo' : 'video';
+                return `${kind}:${address}`;
+            }))].sort();
+
+        return {
+            key: JSON.stringify([n.line, n.point, attachments]),
+            numberKey: JSON.stringify([n.line, n.point]),
+            attachments
+        };
+    }
+
+
+    function getRecordKey(n, doc = null) {
+
+        return getRecordIdentity(n, doc).key;
     }
 
 
@@ -2187,7 +2224,8 @@
         oldKey,
         oldButton,
         action,
-        originWindow = oldButton.ownerDocument.defaultView
+        originWindow = oldButton.ownerDocument.defaultView,
+        submittedRecord = null
     ) {
 
         const start = Date.now();
@@ -2212,7 +2250,8 @@
                 continue;
             }
 
-            const newKey = getRecordKey(readNumberInfo());
+            const currentRecord = getRecordIdentity(readNumberInfo(originWindow), currentDocument);
+            const newKey = currentRecord.key;
             const button = currentDocument.getElementById(
                 action === 'reject' ? 'btnUnPass' : 'btnPass'
             );
@@ -2224,7 +2263,16 @@
                 .some(id => currentDocument.getElementById(id));
             let signal = '';
 
-            if (newKey && newKey !== oldKey) {
+            const numberChanged = submittedRecord &&
+                currentRecord.numberKey !== submittedRecord.numberKey;
+            const attachmentsReplaced = submittedRecord &&
+                submittedRecord.attachments.length > 0 && currentRecord.attachments.length > 0 &&
+                !currentRecord.attachments.some(source => submittedRecord.attachments.includes(source));
+
+            // 同编号时要求附件完全替换；原附件仍在、仅补充 source、
+            // 视频播放/缓冲或归算值变化都不能单独确认提交成功。
+            if (newKey && newKey !== oldKey && reasonInput && button &&
+                (numberChanged || attachmentsReplaced)) {
                 signal = `record:${newKey}`;
             } else if (
                 !newKey && !button && !otherButton && !reasonInput && !numberFields &&
@@ -2393,13 +2441,15 @@
             attemptCount++;
             console.warn(`[GISeis V${VERSION}] 点击 #${btn.id}，记录=${decision.key}`);
             const submissionWindow = btn.ownerDocument.defaultView;
+            const submittedRecord = getRecordIdentity(clickN, btn.ownerDocument);
             btn.click();
 
             const result = await verifySubmission(
                 decision.key,
                 btn,
                 decision.action,
-                submissionWindow
+                submissionWindow,
+                submittedRecord
             );
 
             if (!result.ok) {

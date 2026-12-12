@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GISeis 测量质检助手",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "description": "测量质检页面的编号与附件检查、原因填写和批量审核，支持手动开始及停止。",
   "icons": {
     "16": "icons/16.png",

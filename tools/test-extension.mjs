@@ -102,6 +102,7 @@ function fixture(urlText) {
   const url = new URL(urlText);
   if (url.hostname !== 'www.giseis.com') return '<!doctype html><title>Blocked external request</title>';
   const scenario = url.searchParams.get('case') || 'pass';
+  if (scenario.startsWith('video-')) return videoSurveyHTML(scenario);
   if (scenario === 'embedded' || scenario === 'matched-parent' || scenario === 'nonmatched-child') {
     const src = scenario === 'nonmatched-child'
       ? 'https://www.giseis.com/fixtures/review.html?case=pass'
@@ -110,6 +111,82 @@ function fixture(urlText) {
   }
   if (url.pathname === '/dashboard/workplace') return '<!doctype html><title>Synthetic workplace</title><body>工作台</body>';
   return surveyHTML(scenario === 'reject' || scenario === 'manual');
+}
+
+function videoSurveyHTML(scenario) {
+  return surveyHTML().replace('</body>', `<script>
+    const scenario = ${JSON.stringify(scenario)};
+    const media = document.getElementById('DivImage');
+    function showVideo() {
+      media.innerHTML = '<video controls preload="none" src="https://www.giseis.com/fixtures/same-point.mp4" style="width:160px;height:120px"></video>';
+    }
+    if (scenario === 'video-to-photo' || scenario === 'video-unchanged') showVideo();
+    window.submitReview = function(action) {
+      const countKey = action + 'Clicks';
+      const clicks = Number(document.body.dataset[countKey]) + 1;
+      document.body.dataset[countKey] = String(clicks);
+      if (scenario === 'video-unchanged') {
+        // A failed save may leave the player running and calculated values updated.
+        document.getElementById('valCalPointName').textContent = '1518.50';
+        setInterval(() => media.querySelector('video').setAttribute('data-playback-tick', Date.now()), 200);
+        setTimeout(() => {
+          const video = media.querySelector('video');
+          const source = document.createElement('source');
+          source.src = video.getAttribute('src');
+          video.appendChild(source);
+          video.removeAttribute('src');
+          video.poster = ${JSON.stringify(gif)};
+        }, 500);
+        return;
+      }
+      if (clicks === 1) {
+        if (scenario === 'video-delayed') { setTimeout(showVideo, 9000); return; }
+        if (scenario === 'video-to-photo') {
+          media.innerHTML = '<img style="width:160px;height:120px" src="${gif}">';
+        } else {
+          showVideo();
+        }
+        // The next attachment belongs to the same original line and point.
+        return;
+      }
+      for (const [id,value] of Object.entries({valLineName:'1660',valCalLineName:'1660',valPointName:'1660.5',valCalPointName:'1660.5'})) {
+        document.getElementById(id).textContent = value;
+      }
+    };
+  </script></body>`);
+}
+
+async function checkVideoCases(cdp, record) {
+  for (const scenario of ['video-photo-to-video', 'video-to-photo']) {
+    const page = await openPage(cdp, `https://www.giseis.com/html/M_CHK/Q_Check_Survey.html?case=${scenario}`);
+    try {
+      await page.waitFor('document.querySelector("#q-media")?.textContent.startsWith("有")');
+      await page.evaluate('document.querySelector("#q-count").value="2"; document.querySelector("#q-start").click()');
+      await page.waitFor('document.querySelector("#q-results")?.textContent.includes("通过 2") && !document.querySelector("#q-start").disabled', 15000);
+      assert.equal(await page.evaluate('document.body.dataset.passClicks'), '2');
+      assert.equal(await page.evaluate('document.body.dataset.rejectClicks'), '0');
+      record(`${scenario}: same-number attachments continue without duplicate submission or waiting for video buffering`);
+    } finally { await page.close(); }
+  }
+  let delayed = await openPage(cdp, 'https://www.giseis.com/html/M_CHK/Q_Check_Survey.html?case=video-delayed');
+  try {
+    await delayed.waitFor('document.querySelector("#q-media")?.textContent === "有照片"');
+    await delayed.evaluate('document.querySelector("#q-count").value="1"; document.querySelector("#q-start").click()');
+    await delayed.waitFor('document.querySelector("#q-results")?.textContent.includes("通过 1") && !document.querySelector("#q-start").disabled', 16000);
+    assert.equal(await delayed.evaluate('document.body.dataset.passClicks'), '1');
+    record('video switch delayed by 9 seconds confirms once within the 20-second deadline');
+  } finally { await delayed.close(); }
+  const page = await openPage(cdp, 'https://www.giseis.com/html/M_CHK/Q_Check_Survey.html?case=video-unchanged');
+  try {
+    await page.waitFor('document.querySelector("#q-media")?.textContent === "有视频"');
+    await page.evaluate('document.querySelector("#q-count").value="2"; document.querySelector("#q-start").click()');
+    await page.waitFor('document.querySelector("#q-auto")?.textContent.includes("提交未确认")', 26000);
+    assert.equal(await page.evaluate('document.body.dataset.passClicks'), '1');
+    assert.equal(await page.evaluate('document.querySelector("#q-results").textContent'), '通过 0 / 不通过 0');
+    assert.deepEqual(page.errors, [`[GISeis V${manifest.version}] 提交后未检测到稳定确认信号`]);
+    page.errors.length = 0;
+    record('unchanged video and calculated-value refresh do not confirm a save; timeout stops without clicking again');
+  } finally { await page.close(); }
 }
 
 async function openPage(cdp, url) {
@@ -184,6 +261,11 @@ async function checkBrowser(name, executable) {
     const { id } = await cdp.send('Extensions.loadUnpacked', { path: extensionPath });
     assert(id, 'The browser must return an installed extension id');
     record(`loaded Manifest V3 package (${version.product}, ${id})`);
+
+    if (process.argv.includes('--video-only')) {
+      await checkVideoCases(cdp, record);
+      return { browser: name, product: version.product, checks };
+    }
 
     let page = await openPage(cdp, 'https://www.giseis.com/html/M_CHK/Q_Check_Survey.html?case=reject');
     await page.waitFor('document.querySelector("#q-media")?.textContent === "有照片" && document.querySelector("#snpNPReason")?.value.includes("线号与归算线号不一致")');
@@ -262,6 +344,7 @@ async function checkBrowser(name, executable) {
     await fs.writeFile(path.join(artifactPath, `${name.toLowerCase()}-popup.png`), Buffer.from(screenshot.data, 'base64'));
     record('popup renders matching manifest version and review-page link without runtime errors');
     await page.close();
+    await checkVideoCases(cdp, record);
     return { browser: name, product: version.product, checks };
   } finally {
     await Promise.race([cdp.send('Browser.close').catch(() => {}), delay(2000)]);

@@ -1,7 +1,7 @@
 # GISeis 测量质检助手 V1.6.4 技术文档
 
-> 文档版本：V1.3\
-> 对应脚本版本：GISeis 测量质检助手 V1.6.7\
+> 文档版本：V1.4\
+> 对应脚本版本：GISeis 测量质检助手 V1.6.8\
 > 运行环境：Chrome / Edge 独立 Manifest V3 扩展（或 Tampermonkey）+ GISeis Web 页面\
 > 文档用途：记录当前实现方案、关键参数、审核流程、安全策略、测试方法以及后续待实现功能。
 
@@ -71,7 +71,7 @@ GISeis 指定页面执行。
 V1.6.5 补充实际测量质检入口 `/html/M_CHK/Q_Check_Survey.html` 的匹配规则，
 同时保留旧入口 `/Fun/OpenCheck_Chk_Sur`，支持独立打开及 iframe 加载。
 安装名称、namespace 和发布文件名沿用 V1.6.4，以便已有用户覆盖更新；
-油猴管理面板的版本列和助手面板显示 V1.6.7。新版取消点号格式错误判定；用户手动编辑或清空原因后，当前记录不再被自动补写。审核间隔保持现有设置。
+油猴管理面板的版本列和助手面板显示 V1.6.8。新版取消点号格式错误判定；用户手动编辑或清空原因后，当前记录不再被自动补写。审核间隔保持现有设置。
 浏览器仍需授予 Tampermonkey 用户脚本执行权限及 `www.giseis.com` 网站访问权限。
 
 当前脚本元数据主要包括：
@@ -80,7 +80,7 @@ V1.6.5 补充实际测量质检入口 `/html/M_CHK/Q_Check_Survey.html` 的匹�
 // ==UserScript==
 // @name         GISeis 测量质检助手 V1.6.4
 // @namespace    https://giseis.com/
-// @version      1.6.7
+// @version      1.6.8
 // @match        *://giseis.com/Fun/OpenCheck_Chk_Sur*
 // @match        *://*.giseis.com/Fun/OpenCheck_Chk_Sur*
 // @match        *://giseis.com/html/M_CHK/Q_Check_Survey.html*
@@ -650,6 +650,10 @@ verifySubmission(oldKey, oldButton, action)
 跟踪本次点击的记录、按钮及通过/不通过动作，确认 GISeis 审核区域是否稳定变化。
 
 可接受的确认信号包括当前记录稳定切换为下一条，或同一页面 URL 的完整审核区域稳定消失。
+
+V1.6.8 使用原始线号、点号和附件来源指纹作为记录签名；同一线点可分别对应照片和视频记录。附件地址按 photo/video 类型归一化、去重并排序，video 的 src 与同地址 source 元素等价；不包含播放时间、缓冲状态、poster、归算值及播放器装饰 DOM。
+
+同编号时，提交前后的附件均须非空且来源集合完全替换，稳定 1200 ms 后才视为记录切换；旧附件仍在而仅补充来源、临时空附件、视频播放或归算编号更新，都不能单独确认提交。验证编号从实际被点击按钮所在的窗口读取，避免读取其他 iframe 的记录。结果最多等待 20 秒；不要求视频播放完或媒体解码完成。
 按钮临时 `disabled`、仅某个按钮消失、记录字段短暂为空、AJAX 重新加载或跳转至登录/错误页面不单独视为成功。
 
 检测到确认信号后才执行：
@@ -675,7 +679,7 @@ successCount++;
 ``` javascript
 const MIN_INTERVAL_MS = 4000;
 const STABLE_MS = 1200;
-const VERIFY_TIMEOUT_MS = 8000;
+const VERIFY_TIMEOUT_MS = 20000;
 const VERIFY_POLL_MS = 400;
 const MAX_ALLOWED_COUNT = 100;
 ```
@@ -686,7 +690,7 @@ const MAX_ALLOWED_COUNT = 100;
 --------------------- ------------ ----------------------------
   `MIN_INTERVAL_MS`         4000 ms 上一条确认后至少等待 4 秒才提交下一条
   `STABLE_MS`                1200 ms 编号及附件状态稳定确认时间
-  `VERIFY_TIMEOUT_MS`        8000 ms 提交结果最大等待时间
+  `VERIFY_TIMEOUT_MS`       20000 ms 提交结果最大等待时间
   `VERIFY_POLL_MS`            400 ms 提交状态检测周期
   `MAX_ALLOWED_COUNT`            100 单轮允许输入的最大审核数量
 
@@ -860,7 +864,10 @@ GISeisQC.refresh()
 -   “不通过”按钮缺失、文字不符或原因无法完整写入时，确认停止且没有错误点击；
 -   点击后按钮短暂 `disabled`、单个按钮消失或 AJAX 字段临时为空，确认不累计完成数；
 -   记录稳定切换或完整审核区域稳定消失时，确认只累计一次；
--   超过 8 秒未确认提交时，确认停止、无自动重试、无数量增长；
+-   超过 20 秒未确认提交时，确认停止、无自动重试、无数量增长；
+-   同一原始线点照片切视频、视频切照片时，确认上一条仅计数一次并继续处理下一附件；
+-   视频附件延迟 9 秒才切换时仍能确认；不要求先播放视频；
+-   只改变播放装饰 DOM、poster、相同地址的 video/source 结构或归算值时，不得误计数。
 -   忙碌提交期间多次触发 DOM 监听，确认同一记录只点击一次；
 -   运行中点击“停止审核”，确认没有后续自动点击；
 -   不点击“开始审核”时，确认从不自动提交。
